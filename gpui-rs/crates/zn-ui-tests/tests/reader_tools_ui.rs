@@ -130,6 +130,49 @@ impl Rig<'_> {
 }
 
 #[gpui::test]
+fn plugin_reads_completed_pdf_selection_and_not_stale_text(cx: &mut TestAppContext) {
+    use serde_json::{Value, json};
+    use zn_wasm_runtime::dispatch_reader_import;
+
+    let mut rig = open(cx, "reader-plugin-selection");
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(ATT, "Sample Article", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+    });
+    let host = rig
+        .cx
+        .read(|cx| rig.state.read(cx).plugin_reader_host())
+        .expect("reader host");
+    let selection = |id: &str| {
+        dispatch_reader_import(
+            &host,
+            "reader-probe",
+            "get-selection",
+            &[json!(id)],
+            &|cap| cap == "reader.read",
+        )
+        .expect("reader selection")
+        .expect("reader import")
+    };
+    assert_eq!(selection(ATT), Value::Null);
+
+    // A genuine drag across the first two words of the bundled demo article's title.
+    let (a, b) = (rig.on_page(0.145, 0.095), rig.on_page(0.255, 0.095));
+    rig.press(a, MouseButton::Left);
+    rig.cx
+        .simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
+    rig.draw();
+    assert_eq!(
+        selection(ATT),
+        Value::Null,
+        "only a finished selection is published"
+    );
+    rig.release(b);
+    let selected = selection(ATT);
+    assert_eq!(selected["text"], "Deep learning");
+}
+
+#[gpui::test]
 fn right_click_on_the_color_button_lists_all_colors(cx: &mut TestAppContext) {
     let mut rig = open(cx, "reader-tool-colors");
     assert_eq!(rig.color(), "Yellow");
