@@ -294,7 +294,7 @@ The `ui` area passes `view-context.params` as JSON. For the views registered her
 
 `reader-info`, `text-selection`, `annotation` and `editor-info` are the WIT records, written as JSON with camelCase names (the convention in `ui-tree.schema.json`).
 
-The native PDF `text-selection-popup` slot mounts a `popover` instance per listener for a completed, readable selection. It requires granted `reader.ui` and `reader.read` permissions. Its first native renderer supports up to 32 ordinary `button` nodes per listener with an `on.press` handler in layout containers. Hidden and disabled nodes retain their meaning; press events use the mounted instance and tree revision. Changing the selection or dismissing the popup unmounts it. Other controls, standalone overlays, EPUB, snapshots and Reading View are not supported by this native action strip.
+The native PDF `text-selection-popup` slot mounts a `popover` instance per listener for a completed, readable selection. It requires granted `reader.ui` and `reader.read` permissions. Its first native renderer supports up to 32 ordinary `button` nodes per listener with an `on.press` handler in layout containers. Hidden and disabled nodes retain their meaning; press events use the mounted instance and tree revision. Changing the selection or dismissing the popup unmounts it. The native strip consumes the render results returned by mount, update-context and press callbacks; arbitrary asynchronous `ui.push`/`ui.refresh`, other controls, standalone overlays, EPUB, snapshots and Reading View are not yet supported here.
 
 
 ## Open questions for the user

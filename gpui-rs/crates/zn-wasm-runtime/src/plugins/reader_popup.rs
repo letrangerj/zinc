@@ -68,6 +68,7 @@ fn actions(tree: &WitUiTree) -> Vec<ReaderPopupAction> {
 struct PopupState {
     mounted: Option<std::sync::Weak<Mutex<ComponentInstanceHandle>>>,
     hidden: bool,
+    pending_update: Option<Value>,
     tree: Option<WitUiTree>,
 }
 
@@ -92,10 +93,29 @@ impl PopupInner {
     }
 
     fn queue(self: &Arc<Self>, func: &'static str, context: Value) {
+        // Resize/theme changes may produce many render passes while a plugin is
+        // busy. Keep at most one queued, latest update for this mounted view.
+        let context = if func == "update-context" {
+            let mut state = self.lock();
+            if state.pending_update.replace(context).is_some() {
+                return;
+            }
+            Value::Null
+        } else {
+            context
+        };
         let owned = self.clone();
         queue_job(
             format!("{:p}/{}", Arc::as_ptr(&self.host), self.plugin),
             move || {
+                let context = if func == "update-context" {
+                    let Some(latest) = owned.lock().pending_update.take() else {
+                        return;
+                    };
+                    latest
+                } else {
+                    context
+                };
                 owned.call(func, context);
                 owned.signal.raise();
             },
@@ -196,9 +216,52 @@ impl PopupInner {
                 args.push(context["context"].clone());
             }
         }
-        let mut handle = component
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another callback may have held the component for a while. Check permission,
+        // current reader selection and component identity again after obtaining its lock.
+        // Never wait for the runtime lock while holding the component lock: other
+        // runtime paths take them in the opposite order.
+        let mut handle = loop {
+            let handle = component
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let runtime = match self.host.try_lock() {
+                Ok(runtime) => runtime,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    drop(handle);
+                    drop(self.host.lock());
+                    continue;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    self.lock().tree = None;
+                    if closing {
+                        self.ui.unregister_view(self.instance);
+                    }
+                    return;
+                }
+            };
+            let same_component = runtime
+                .plugins
+                .get(&self.plugin)
+                .and_then(|r| r.component.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(current, &component));
+            let valid = same_component
+                && (closing
+                    || (self.alive.load(Ordering::Acquire)
+                        && self.allowed(&runtime)
+                        && self
+                            .reader_host
+                            .pdf_popup_context(&self.reader)
+                            .is_some_and(|current| current["selection"] == context["selection"])));
+            drop(runtime);
+            if !valid {
+                self.lock().tree = None;
+                if closing {
+                    self.ui.unregister_view(self.instance);
+                }
+                return;
+            }
+            break handle;
+        };
         if !handle.has_export("ui-events", func) {
             if closing {
                 self.ui.unregister_view(self.instance);
