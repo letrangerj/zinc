@@ -832,10 +832,19 @@ impl InProcessHostDispatcher {
                     .unwrap_or_default();
                 // reader-events.on-reader-event uses the typed event bus rather than the
                 // older JSON hook dispatcher. Keep both registries in step.
-                st.event_bus
-                    .lock()
-                    .map_err(|_| ComponentImportError::Trap("event bus poisoned".into()))?
-                    .subscribe_reader(plugin_id, kinds.clone());
+                {
+                    let mut bus = st
+                        .event_bus
+                        .lock()
+                        .map_err(|_| ComponentImportError::Trap("event bus poisoned".into()))?;
+                    if kinds.is_empty() {
+                        // The WIT list replaces the previous list; an empty list subscribes
+                        // to no events. Do not turn an unsubscribe into a text subscription.
+                        bus.forget_reader_subscription(plugin_id);
+                    } else {
+                        bus.subscribe_reader(plugin_id, kinds.clone());
+                    }
+                }
                 st.reader_subscriptions.insert(plugin_id.to_owned(), kinds);
                 Ok(Value::Null)
             }
@@ -6426,6 +6435,11 @@ mod tests {
         host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
             .expect("replace, not append");
         assert_eq!(bus.lock().unwrap().deliveries(&selection).len(), 1);
+        host.call_host_import(id, "reader", "subscribe", &[json!([])])
+            .expect("unsubscribe all");
+        assert!(bus.lock().unwrap().deliveries(&selection).is_empty());
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe again");
         host.revoke_permission(id, "reader.read").unwrap();
         assert!(host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])]).is_err());
         assert!(bus.lock().unwrap().deliveries(&selection).is_empty(), "revocation cancels the subscription");

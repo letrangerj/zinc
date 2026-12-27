@@ -487,6 +487,15 @@ impl PluginHostRuntime {
         reports
     }
 
+    fn waits_for_earlier_reader_event(&self, delivery: &Delivery) -> bool {
+        delivery.iface == "reader-events"
+            && self.deferred.iter().any(|earlier| {
+                earlier.iface == "reader-events"
+                    && earlier.plugin == delivery.plugin
+                    && earlier.subscription == delivery.subscription
+            })
+    }
+
     // Reader events contain document text. Recheck the live grant and subscription even
     // if a callback was queued before permission or the subscription changed.
     fn reader_delivery_allowed(
@@ -530,6 +539,10 @@ impl PluginHostRuntime {
         let Some(component) = record.component.clone() else {
             return PluginEventReport::skipped(delivery, "the plugin is not running");
         };
+        if self.waits_for_earlier_reader_event(delivery) {
+            self.defer(delivery);
+            return PluginEventReport::skipped(delivery, "an earlier reader event is waiting");
+        }
         let Some(mut handle) = idle(&component) else {
             // A call of this plugin is waiting for the user. A lifecycle hook cannot be postponed.
             self.defer(delivery);
@@ -773,13 +786,7 @@ impl PluginHostRuntime {
                         (Some(engine), Some(component)) => {
                             // If this plugin is currently blocked on another interactive call,
                             // defer non-lifecycle deliveries instead of stalling the pump.
-                            let waits_for_earlier_reader_event = delivery.iface == "reader-events"
-                                && runtime.deferred.iter().any(|earlier| {
-                                    earlier.iface == "reader-events"
-                                        && earlier.plugin == delivery.plugin
-                                        && earlier.subscription == delivery.subscription
-                                });
-                            if waits_for_earlier_reader_event || idle(&component).is_none() {
+                            if runtime.waits_for_earlier_reader_event(&delivery) || idle(&component).is_none() {
                                 runtime.defer(&delivery);
                                 Err(PluginEventReport::skipped(
                                     &delivery,
