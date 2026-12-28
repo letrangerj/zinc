@@ -278,10 +278,13 @@ impl PluginHostRuntime {
         let deferred = std::mem::take(&mut self.deferred);
         reports.extend(self.run_deliveries(deferred));
         let queued = self
-            .with_event_bus(|bus| bus.take_queued())
+            .with_event_bus(|bus| bus.take_queued_for_dispatch())
             .unwrap_or_default();
         for event in queued {
-            reports.extend(self.dispatch_plugin_event(event));
+            let deliveries = self
+                .with_event_bus(|bus| bus.queued_deliveries(&event))
+                .unwrap_or_default();
+            reports.extend(self.run_deliveries(deliveries));
         }
         reports
     }
@@ -484,7 +487,39 @@ impl PluginHostRuntime {
         reports
     }
 
+    fn waits_for_earlier_reader_event(&self, delivery: &Delivery) -> bool {
+        delivery.iface == "reader-events"
+            && self.deferred.iter().any(|earlier| {
+                earlier.iface == "reader-events"
+                    && earlier.plugin == delivery.plugin
+                    && earlier.subscription == delivery.subscription
+            })
+    }
+
+    // Reader events contain document text. Recheck the live grant and subscription even
+    // if a callback was queued before permission or the subscription changed.
+    fn reader_delivery_allowed(
+        state: &Mutex<SharedImportState>,
+        delivery: &Delivery,
+    ) -> bool {
+        if delivery.iface != "reader-events" {
+            return true;
+        }
+        state.lock().is_ok_and(|st| {
+            InProcessHostDispatcher::check_cap(&st, &delivery.plugin, "reader.read").is_ok()
+                && st.event_bus.lock().is_ok_and(|bus| {
+                    bus.has_reader_subscription(&delivery.plugin, delivery.subscription)
+                })
+        })
+    }
+
     fn run_one_delivery(&mut self, delivery: &Delivery, deadline_ms: u64) -> PluginEventReport {
+        if !Self::reader_delivery_allowed(&self.shared_imports, delivery) {
+            return PluginEventReport::skipped(
+                delivery,
+                "the reader permission or subscription is no longer active",
+            );
+        }
         if let Some(reason) = self
             .with_event_bus(|bus| bus.failure(&delivery.plugin).map(str::to_owned))
             .flatten()
@@ -504,6 +539,10 @@ impl PluginHostRuntime {
         let Some(component) = record.component.clone() else {
             return PluginEventReport::skipped(delivery, "the plugin is not running");
         };
+        if self.waits_for_earlier_reader_event(delivery) {
+            self.defer(delivery);
+            return PluginEventReport::skipped(delivery, "an earlier reader event is waiting");
+        }
         let Some(mut handle) = idle(&component) else {
             // A call of this plugin is waiting for the user. A lifecycle hook cannot be postponed.
             self.defer(delivery);
@@ -650,12 +689,12 @@ impl PluginHostRuntime {
                     .unwrap_or_default(),
             );
             let queued = runtime
-                .with_event_bus(|bus| bus.take_queued())
+                .with_event_bus(|bus| bus.take_queued_for_dispatch())
                 .unwrap_or_default();
             for event in queued {
                 deliveries.extend(
                     runtime
-                        .with_event_bus(|bus| bus.deliveries(&event))
+                        .with_event_bus(|bus| bus.queued_deliveries(&event))
                         .unwrap_or_default(),
                 );
             }
@@ -707,7 +746,12 @@ impl PluginHostRuntime {
                 let Ok(mut runtime) = host.lock() else {
                     break;
                 };
-                if let Some(reason) = runtime
+                if !Self::reader_delivery_allowed(&runtime.shared_imports, &delivery) {
+                    Err(PluginEventReport::skipped(
+                        &delivery,
+                        "the reader permission or subscription is no longer active",
+                    ))
+                } else if let Some(reason) = runtime
                     .with_event_bus(|bus| bus.failure(&delivery.plugin).map(str::to_owned))
                     .flatten()
                 {
@@ -742,21 +786,21 @@ impl PluginHostRuntime {
                         (Some(engine), Some(component)) => {
                             // If this plugin is currently blocked on another interactive call,
                             // defer non-lifecycle deliveries instead of stalling the pump.
-                            if idle(&component).is_none() {
+                            if runtime.waits_for_earlier_reader_event(&delivery) || idle(&component).is_none() {
                                 runtime.defer(&delivery);
                                 Err(PluginEventReport::skipped(
                                     &delivery,
                                     "the plugin is waiting for the user",
                                 ))
                             } else {
-                                Ok((engine, component, ui_host))
+                                Ok((engine, component, ui_host, Arc::clone(&runtime.shared_imports)))
                             }
                         }
                     }
                 }
             };
 
-            let (engine, component, ui_host) = match prepared {
+            let (engine, component, ui_host, shared_imports) = match prepared {
                 Ok(v) => v,
                 Err(report) => {
                     reports.push(report);
@@ -766,6 +810,15 @@ impl PluginHostRuntime {
 
             let result = {
                 let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
+                // A competing guest call can acquire the component first. Check the live
+                // grant again immediately before entering the guest, without the runtime lock.
+                if !Self::reader_delivery_allowed(&shared_imports, &delivery) {
+                    reports.push(PluginEventReport::skipped(
+                        &delivery,
+                        "the reader permission or subscription is no longer active",
+                    ));
+                    continue;
+                }
                 if !handle.has_export(&delivery.iface, &delivery.func) {
                     if let Some(timer) = delivery.timer {
                         if let Ok(runtime) = host.lock() {

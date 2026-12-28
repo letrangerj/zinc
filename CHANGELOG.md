@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **PDF selection events for plugins:** plugins with reader permission can subscribe to completed text selections and clear events, for dictionaries and other reader tools.
+
 ## [0.9.4] - 2026-12-28
 
 ### Added
