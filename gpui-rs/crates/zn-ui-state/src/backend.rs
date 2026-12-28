@@ -4834,6 +4834,7 @@ impl AppState {
         let mut columns = Vec::new();
         let mut sections = Vec::new();
         let mut reader_buttons = Vec::new();
+        let mut selection_popup_listeners = Vec::new();
         for c in contributions {
             let label = c.title.clone().unwrap_or_else(|| c.id.clone());
             match c.kind {
@@ -4878,15 +4879,33 @@ impl AppState {
                         body,
                     });
                 }
-                ContributionKind::ReaderButton => reader_buttons.push(PluginReaderButton {
-                    plugin_id: c.plugin_id,
-                    id: c.id,
-                    label,
-                    icon: c.icon.unwrap_or_else(|| "sparkles".into()),
-                }),
+                ContributionKind::ReaderButton => {
+                    // A popup listener is not a toolbar button. Only the PDF slot is handled
+                    // here; leave the legacy handling of other reader registrations unchanged.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if c.metadata["target"]["tag"].as_str() == Some("slot")
+                        && c.metadata["target"]["val"].as_str() == Some("text-selection-popup")
+                    {
+                        if zn_wasm_runtime::plugins::is_pdf_selection_popup_listener(&c.metadata)
+                            && ph.require_permission(&c.plugin_id, "reader.ui").is_ok()
+                            && ph.require_permission(&c.plugin_id, "reader.read").is_ok()
+                        {
+                            selection_popup_listeners.push((c.plugin_id, c.id));
+                        }
+                        continue;
+                    }
+                    reader_buttons.push(PluginReaderButton {
+                        plugin_id: c.plugin_id,
+                        id: c.id,
+                        label,
+                        icon: c.icon.unwrap_or_else(|| "sparkles".into()),
+                    });
+                }
                 _ => {}
             }
         }
+        selection_popup_listeners.sort();
+        selection_popup_listeners.dedup();
         drop(ph);
         self.plugin_sections_stale = !sections.is_empty();
         self.plugins = PluginUiRegistry {
@@ -4895,6 +4914,7 @@ impl AppState {
             columns,
             sections,
             reader_buttons,
+            selection_popup_listeners,
         };
     }
 

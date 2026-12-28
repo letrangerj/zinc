@@ -1,0 +1,549 @@
+//! Native PDF selection popup button views. Each actual popup has its own WIT instance, not
+//! the legacy item-pane action surface. Calls share the ordinary per-plugin queue.
+use super::plugin_events::queue_job;
+use super::*;
+use crate::events::PumpSignal;
+use crate::host_reader::PluginReaderHost;
+use crate::host_ui::{PluginUiHost, default_ui_text};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderPopupAction {
+    pub handler: String,
+    pub node_key: Option<String>,
+    pub label: String,
+    pub disabled: bool,
+    pub rev: u64,
+}
+
+fn collect_actions(
+    node: &Value,
+    rev: u64,
+    inherited_disabled: bool,
+    out: &mut Vec<ReaderPopupAction>,
+) {
+    if out.len() >= 32 || node.get("hidden").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let disabled =
+        inherited_disabled || node.get("disabled").and_then(Value::as_bool) == Some(true);
+    if node.get("type").and_then(Value::as_str) == Some("button") {
+        let binding = &node["on"]["press"];
+        let handler = binding.as_str().or_else(|| binding["handler"].as_str());
+        if let Some(handler) = handler.filter(|h| !h.is_empty()) {
+            let label = default_ui_text(&node["label"]);
+            if !label.is_empty() {
+                out.push(ReaderPopupAction {
+                    handler: handler.to_owned(),
+                    node_key: node["key"].as_str().map(str::to_owned),
+                    label,
+                    disabled,
+                    rev,
+                });
+            }
+        }
+        return;
+    }
+    // Only ordinary layout containers are supported initially, not hidden tab/deck content
+    // or interactive inputs. A popup is a small action strip, not a second item pane.
+    if matches!(
+        node["type"].as_str(),
+        Some("box" | "grid" | "toolbar" | "group" | "section" | "card" | "scroll")
+    ) {
+        if let Some(children) = node["children"].as_array() {
+            for child in children {
+                collect_actions(child, rev, disabled, out);
+            }
+        }
+    }
+}
+
+fn actions(tree: &WitUiTree) -> Vec<ReaderPopupAction> {
+    let mut out = Vec::new();
+    collect_actions(&tree.root, tree.rev, false, &mut out);
+    out
+}
+
+#[derive(Default)]
+struct PopupState {
+    mounted: Option<std::sync::Weak<Mutex<ComponentInstanceHandle>>>,
+    hidden: bool,
+    pending_update: Option<Value>,
+    tree: Option<WitUiTree>,
+}
+
+struct PopupInner {
+    host: Arc<Mutex<PluginHostRuntime>>,
+    ui: PluginUiHost,
+    reader_host: PluginReaderHost,
+    plugin: String,
+    listener: String,
+    reader: String,
+    instance: u64,
+    alive: AtomicBool,
+    state: Mutex<PopupState>,
+    signal: Arc<PumpSignal>,
+}
+
+impl PopupInner {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PopupState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn queue(self: &Arc<Self>, func: &'static str, context: Value) {
+        // Resize/theme changes may produce many render passes while a plugin is
+        // busy. Keep at most one queued, latest update for this mounted view.
+        let context = if func == "update-context" {
+            let mut state = self.lock();
+            if state.pending_update.replace(context).is_some() {
+                return;
+            }
+            Value::Null
+        } else {
+            context
+        };
+        let owned = self.clone();
+        queue_job(
+            format!("{:p}/{}", Arc::as_ptr(&self.host), self.plugin),
+            move || {
+                let context = if func == "update-context" {
+                    let Some(latest) = owned.lock().pending_update.take() else {
+                        return;
+                    };
+                    latest
+                } else {
+                    context
+                };
+                owned.call(func, context);
+                owned.signal.raise();
+            },
+        );
+    }
+
+    fn allowed(&self, runtime: &PluginHostRuntime) -> bool {
+        runtime
+            .plugins
+            .get(&self.plugin)
+            .is_some_and(|r| r.summary.enabled)
+            && runtime
+                .require_permission(&self.plugin, "reader.ui")
+                .is_ok()
+            && runtime
+                .require_permission(&self.plugin, "reader.read")
+                .is_ok()
+            && runtime.contributions().iter().any(|c| {
+                c.plugin_id == self.plugin
+                    && c.id == self.listener
+                    && c.kind == ContributionKind::ReaderButton
+                    && is_pdf_selection_popup_listener(&c.metadata)
+            })
+    }
+
+    fn call(&self, func: &str, context: Value) {
+        let closing = func == "unmount";
+        if !closing && !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let prep = self.host.lock().ok().and_then(|runtime| {
+            if !closing && !self.allowed(&runtime) {
+                return None;
+            }
+            let component = runtime.plugins.get(&self.plugin)?.component.clone()?;
+            let engine = runtime
+                .sandbox
+                .get()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.engine().clone());
+            Some((component, engine))
+        });
+        let Some((component, engine)) = prep else {
+            self.lock().tree = None;
+            if closing {
+                self.ui.unregister_view(self.instance);
+            }
+            return;
+        };
+        if func != "mount" {
+            // A plugin may have been disabled or upgraded while its old view was open.
+            // Never dispatch its old instance to a replacement component.
+            let mut state = self.lock();
+            if !state
+                .mounted
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|mounted| Arc::ptr_eq(&mounted, &component))
+            {
+                state.tree = None;
+                if closing {
+                    self.ui.unregister_view(self.instance);
+                }
+                return;
+            }
+        }
+        let is_press = func == "on-event";
+        let mut args = vec![json!({"$big": self.instance.to_string()})];
+        if !closing {
+            let Some(current) = self.reader_host.pdf_popup_context(&self.reader) else {
+                return;
+            };
+            // Ignore a mount/update or press queued for an earlier selection.
+            if current["selection"] != context["selection"] || !self.alive.load(Ordering::Acquire) {
+                return;
+            }
+            if is_press {
+                let Some(event) = context.get("event") else {
+                    return;
+                };
+                let state = self.lock();
+                if state.hidden {
+                    return;
+                }
+                let Some(tree) = state.tree.as_ref() else {
+                    return;
+                };
+                if !actions(tree).iter().any(|a| {
+                    !a.disabled
+                        && json!(a.handler) == event["handler"]
+                        && json!(a.node_key) == event["nodeKey"]
+                        && event["rev"]["$big"] == a.rev.to_string()
+                }) {
+                    return;
+                }
+                args.push(event.clone());
+            } else {
+                args.push(context["context"].clone());
+            }
+        }
+        // Another callback may have held the component for a while. Check permission,
+        // current reader selection and component identity again after obtaining its lock.
+        // Never wait for the runtime lock while holding the component lock: other
+        // runtime paths take them in the opposite order.
+        let mut handle = loop {
+            let handle = component
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let runtime = match self.host.try_lock() {
+                Ok(runtime) => runtime,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    drop(handle);
+                    drop(self.host.lock());
+                    continue;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    self.lock().tree = None;
+                    if closing {
+                        self.ui.unregister_view(self.instance);
+                    }
+                    return;
+                }
+            };
+            let same_component = runtime
+                .plugins
+                .get(&self.plugin)
+                .and_then(|r| r.component.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(current, &component));
+            let valid = same_component
+                && (closing
+                    || (self.alive.load(Ordering::Acquire)
+                        && self.allowed(&runtime)
+                        && self
+                            .reader_host
+                            .pdf_popup_context(&self.reader)
+                            .is_some_and(|current| current["selection"] == context["selection"])));
+            drop(runtime);
+            if !valid {
+                self.lock().tree = None;
+                if closing {
+                    self.ui.unregister_view(self.instance);
+                }
+                return;
+            }
+            break handle;
+        };
+        if !handle.has_export("ui-events", func) {
+            if closing {
+                self.ui.unregister_view(self.instance);
+            }
+            return;
+        }
+        if !closing && (!self.alive.load(Ordering::Acquire) || Arc::strong_count(&component) == 1) {
+            return;
+        }
+        let invoke = |handle: &mut ComponentInstanceHandle, func: &str, args: &[Value]| {
+            self.ui.interactive(&self.plugin, || match &engine {
+                Some(eng) => {
+                    handle.call_export_within("ui-events", func, args, eng, UI_CALL_DEADLINE_MS)
+                }
+                None => handle.call_export("ui-events", func, args),
+            })
+        };
+        if func == "mount" {
+            self.lock().mounted = Some(Arc::downgrade(&component));
+        }
+        let response = invoke(&mut handle, func, &args);
+        if closing {
+            self.ui.unregister_view(self.instance);
+        }
+        if let Some(failure) = component_call_failure(&format!("ui-events.{func}"), &response) {
+            drop(handle);
+            if let Ok(mut runtime) = self.host.lock() {
+                let current = runtime
+                    .plugins
+                    .get(&self.plugin)
+                    .and_then(|r| r.component.as_ref());
+                if current.is_some_and(|c| Arc::ptr_eq(c, &component)) {
+                    let report = runtime.record_plugin_failure(&self.plugin, &failure);
+                    runtime.defer_failures([report]);
+                }
+            }
+            self.lock().tree = None;
+            return;
+        }
+        if closing || !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let WireResult::Ok(value) = response else {
+            return;
+        };
+        let Ok(result) = serde_json::from_value::<WitRenderResult>(value) else {
+            return;
+        };
+        let hidden = result
+            .meta
+            .and_then(|meta| meta.enabled)
+            .map(|enabled| !enabled);
+        let mut state = self.lock();
+        let updated = match result.content {
+            WitContentUpdate::Unchanged => state.tree.clone(),
+            WitContentUpdate::Json(raw) => serde_json::from_str::<WitUiTree>(&raw)
+                .ok()
+                .filter(|tree| tree.validate().is_ok()),
+            WitContentUpdate::Patch(raw) => {
+                let patched = state.tree.clone().and_then(|mut tree| {
+                    let patch: WitPatchSet = serde_json::from_str(&raw).ok()?;
+                    tree.apply_patch(&patch).ok()?;
+                    Some(tree)
+                });
+                if patched.is_some() {
+                    patched
+                } else {
+                    // The host lost the patch base; request a whole tree as specified by WIT.
+                    drop(state);
+                    let resync = invoke(&mut handle, "resync", &args[..1]);
+                    state = self.lock();
+                    match resync {
+                        WireResult::Ok(v) => serde_json::from_value::<WitRenderResult>(v)
+                            .ok()
+                            .and_then(|r| match r.content {
+                                WitContentUpdate::Json(raw) => {
+                                    serde_json::from_str::<WitUiTree>(&raw)
+                                        .ok()
+                                        .filter(|tree| tree.validate().is_ok())
+                                }
+                                _ => None,
+                            }),
+                        _ => None,
+                    }
+                }
+            }
+        };
+        // Permission, selection and component identity can change during the callback.
+        // Drop its lock before re-checking the runtime to avoid reversing the lock order.
+        drop(state);
+        drop(handle);
+        let valid = self.alive.load(Ordering::Acquire)
+            && self
+                .reader_host
+                .pdf_popup_context(&self.reader)
+                .is_some_and(|current| current["selection"] == context["selection"])
+            && self.host.lock().ok().is_some_and(|runtime| {
+                runtime
+                    .plugins
+                    .get(&self.plugin)
+                    .and_then(|r| r.component.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, &component))
+                    && self.allowed(&runtime)
+            });
+        let mut state = self.lock();
+        state.tree = if valid { updated } else { None };
+        if let Some(hidden) = hidden {
+            state.hidden = hidden;
+        }
+    }
+}
+
+/// Registration metadata is canonical WIT JSON, not a generic toolbar button.
+pub fn is_pdf_selection_popup_listener(metadata: &Value) -> bool {
+    metadata["target"]["tag"].as_str() == Some("slot")
+        && metadata["target"]["val"].as_str() == Some("text-selection-popup")
+        && metadata["readerKinds"].as_array().is_some_and(|kinds| {
+            kinds.is_empty() || kinds.iter().any(|kind| kind.as_str() == Some("pdf"))
+        })
+}
+
+/// One mounted popup. Dropping it immediately makes pending presses stale, then queues unmount
+/// after calls already sent to that plugin. The result signal wakes only its waiting UI task.
+pub struct ReaderPopupView {
+    inner: Arc<PopupInner>,
+    selection: Value,
+    context: Value,
+}
+
+impl ReaderPopupView {
+    pub fn new(
+        host: Arc<Mutex<PluginHostRuntime>>,
+        ui: PluginUiHost,
+        reader_host: PluginReaderHost,
+        plugin: String,
+        listener: String,
+        reader: String,
+        params: Value,
+        width: f32,
+    ) -> Self {
+        let instance = ui.alloc_instance();
+        ui.register_view(&plugin, instance);
+        let inner = Arc::new(PopupInner {
+            host,
+            ui,
+            reader_host,
+            plugin,
+            listener,
+            reader,
+            instance,
+            alive: AtomicBool::new(true),
+            state: Mutex::new(PopupState::default()),
+            signal: Arc::new(PumpSignal::default()),
+        });
+        let context = Self::view_context(&inner, &params, width);
+        let selection = params["selection"].clone();
+        inner.queue("mount", json!({"context": context, "selection": selection}));
+        Self {
+            inner,
+            selection,
+            context,
+        }
+    }
+
+    fn view_context(inner: &PopupInner, params: &Value, width: f32) -> Value {
+        let theme = inner.ui.theme_info_json();
+        json!({
+            "view": inner.listener,
+            "surface": "popover",
+            "params": params.to_string(),
+            "theme": theme["mode"].as_str().unwrap_or("light"),
+            "width": width,
+            "height": 34.0,
+            "locale": theme["locale"].as_str().unwrap_or("en-US"),
+        })
+    }
+
+    pub fn belongs_to(
+        &self,
+        host: &Arc<Mutex<PluginHostRuntime>>,
+        plugin: &str,
+        listener: &str,
+        params: &Value,
+    ) -> bool {
+        Arc::ptr_eq(&self.inner.host, host)
+            && self.inner.plugin == plugin
+            && self.inner.listener == listener
+            && self.selection == params["selection"]
+    }
+
+    pub fn update(&mut self, params: &Value, width: f32) {
+        let context = Self::view_context(&self.inner, params, width);
+        if context != self.context {
+            self.context = context;
+            self.inner.queue(
+                "update-context",
+                json!({"context": self.context, "selection": self.selection}),
+            );
+        }
+    }
+
+    pub fn signal(&self) -> Arc<PumpSignal> {
+        self.inner.signal.clone()
+    }
+
+    pub fn instance(&self) -> u64 {
+        self.inner.instance
+    }
+
+    pub fn actions(&self) -> Vec<ReaderPopupAction> {
+        self.inner
+            .state
+            .try_lock()
+            .ok()
+            .and_then(|s| {
+                if s.hidden {
+                    None
+                } else {
+                    s.tree.as_ref().map(actions)
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn press(&self, action: &ReaderPopupAction) {
+        if action.disabled {
+            return;
+        }
+        self.inner.queue(
+            "on-event",
+            json!({
+                "selection": self.selection,
+                "event": {
+                    "handler": action.handler,
+                    "nodeKey": action.node_key,
+                    "kind": "press",
+                    "modifiers": {},
+                    "payload": {"tag": "none"},
+                    "rev": {"$big": action.rev.to_string()}
+                }
+            }),
+        );
+    }
+}
+
+impl Drop for ReaderPopupView {
+    fn drop(&mut self) {
+        self.inner.alive.store(false, Ordering::Release);
+        self.inner.queue("unmount", Value::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_actions_honor_binding_visibility_and_disabled_ancestors() {
+        let tree = WitUiTree {
+            rev: 8,
+            styles: vec![],
+            root: json!({
+                "type":"box", "children":[
+                    {"type":"button","label":"Translate","key":"btn","on":{"press":{"handler":"translate"}}},
+                    {"type":"button","label":"Hidden","hidden":true,"on":{"press":"hidden"}},
+                    {"type":"box","disabled":true,"children":[{"type":"button","label":"Disabled","on":{"press":"disabled"}}]},
+                    {"type":"button","label":"No handler"}
+                ]
+            }),
+        };
+        let result = actions(&tree);
+        assert_eq!(result.len(), 2);
+        assert_eq!(
+            result[0],
+            ReaderPopupAction {
+                handler: "translate".into(),
+                node_key: Some("btn".into()),
+                label: "Translate".into(),
+                disabled: false,
+                rev: 8
+            }
+        );
+        assert!(result[1].disabled);
+    }
+}

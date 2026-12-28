@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **Plugin actions beside selected PDF text:** plugins with Reader access can add buttons to the floating text selection popup, for tools such as translation or dictionaries.
+
 ## [0.9.4] - 2026-12-28
 
 ### Added
