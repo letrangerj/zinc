@@ -6473,6 +6473,71 @@ mod tests {
     }
 
     #[test]
+    fn reader_event_subscription_import_filters_and_replaces_and_requires_permission() {
+        let tmp = temp_test_dir("reader-events");
+        let id = "reader-event-probe@zinc.test";
+        let dir = tmp.join("installed").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), json!({
+            "manifest_version": 1,
+            "id": id,
+            "name": "Reader event probe",
+            "version": "1.0.0",
+            "zinc": { "api_version": "0.1" },
+            "main": { "wasm": "plugin.wasm", "world": "plugin-reader", "language": "rust" },
+            "permissions": { "capabilities": ["reader.read"] }
+        }).to_string()).unwrap();
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)], tmp.join("cache"), Some(tmp.join("state.json")),
+        ).expect("discover");
+        assert!(host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])]).is_err());
+        host.grant_permission(id, "reader.read").unwrap();
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe");
+        let selection = PluginEvent::ReaderEvent {
+            kind: "selection-changed".into(),
+            event: json!({"tag":"selection-changed","val":{"reader":"PDF00001","selection":null}}),
+        };
+        let page = PluginEvent::ReaderEvent {
+            kind: "page-changed".into(),
+            event: json!({"tag":"page-changed","val":{"reader":"PDF00001","pageIndex":0,"pageLabel":"1"}}),
+        };
+        let bus = host.event_bus();
+        let original = bus.lock().unwrap().deliveries(&selection);
+        assert_eq!(original.len(), 1, "real reader.subscribe adds a typed callback");
+        assert_eq!(original[0].callback(), "reader-events.on-reader-event");
+        assert!(bus.lock().unwrap().deliveries(&page).is_empty());
+        host.call_host_import(id, "reader", "subscribe", &[json!(["page-changed"])])
+            .expect("replace subscription");
+        assert!(bus.lock().unwrap().deliveries(&selection).is_empty());
+        assert_eq!(bus.lock().unwrap().deliveries(&page).len(), 1);
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe again");
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("replace, not append");
+        assert_eq!(bus.lock().unwrap().deliveries(&selection).len(), 1);
+        host.call_host_import(id, "reader", "subscribe", &[json!([])])
+            .expect("unsubscribe all");
+        assert!(bus.lock().unwrap().deliveries(&selection).is_empty());
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe again");
+        host.revoke_permission(id, "reader.read").unwrap();
+        assert!(host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])]).is_err());
+        assert!(bus.lock().unwrap().deliveries(&selection).is_empty(), "revocation cancels the subscription");
+        // Even a delivery already prepared before revocation must pass the live permission
+        // check. Simulate a stale registry entry to exercise both dispatch paths.
+        bus.lock().unwrap().subscribe_reader(id, vec!["selection-changed".into()]);
+        let reports = host.dispatch_plugin_event(selection.clone());
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].skipped_reason().is_some_and(|r| r.contains("reader permission")));
+        let shared = Arc::new(Mutex::new(host));
+        let reports = PluginHostRuntime::dispatch_event_off_lock(&shared, selection);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].skipped_reason().is_some_and(|r| r.contains("reader permission")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn reader_imports_route_to_plugin_reader_host() {
         let host = PluginHostRuntime::empty();
         if let Ok(mut st) = host.shared_imports.lock() {
