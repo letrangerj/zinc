@@ -541,3 +541,147 @@ fn a_drawn_area_opens_its_comment_on_click_with_the_tool_on_or_off(cx: &mut Test
         "{rows:?}"
     );
 }
+
+#[gpui::test]
+fn pdf_selection_popup_mounts_and_dispatches_plugin_action(cx: &mut TestAppContext) {
+    use serde_json::json;
+    use zn_wasm_runtime::mock_reader_popup::{PLUGIN_ID, component};
+
+    let mut rig = open(cx, "reader-plugin-popup");
+    let path = rig._fixture.dir.join("popup-probe");
+    std::fs::create_dir_all(&path).expect("create test plugin");
+    std::fs::write(
+        path.join("plugin.wasm"),
+        component().expect("actual WIT component"),
+    )
+    .expect("write component");
+    std::fs::write(
+        path.join("manifest.json"),
+        json!({
+            "manifest_version": 1, "id": PLUGIN_ID, "name": "Popup Probe", "version": "0.1.0",
+            "zinc": {"api_version": "0.1"},
+            "main": {"wasm": "plugin.wasm", "world": "plugin-reader", "language": "rust"},
+            "activation_events": ["onStartup"],
+            "permissions": {"capabilities": ["reader.ui", "reader.read"]}
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(ATT, "Sample Article", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+        st.approve_plugin_install(&path, &["reader.ui".into(), "reader.read".into()], cx)
+            .expect("install probe");
+    });
+    // This test uses a real component, compiled in the test's temporary plugin directory.
+    for _ in 0..100 {
+        rig.draw();
+        if rig.cx.read(|cx| {
+            rig.state
+                .read(cx)
+                .plugins
+                .plugins
+                .iter()
+                .any(|p| p.id == PLUGIN_ID && p.enabled)
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        rig.cx.read(|cx| rig
+            .state
+            .read(cx)
+            .plugins
+            .plugins
+            .iter()
+            .any(|p| p.id == PLUGIN_ID && p.enabled)),
+        "probe installed and enabled"
+    );
+
+    let (a, b) = (rig.on_page(0.145, 0.095), rig.on_page(0.255, 0.095));
+    rig.press(a, MouseButton::Left);
+    rig.cx
+        .simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
+    rig.draw();
+    assert!(
+        rig.cx.debug_bounds("reader-float-plugin-actions").is_none(),
+        "do not mount while dragging"
+    );
+    rig.release(b);
+    let wait_for = |rig: &mut Rig<'_>, selector: &'static str| {
+        for _ in 0..100 {
+            rig.draw();
+            if let Some(bounds) = rig.cx.debug_bounds(selector) {
+                return bounds;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("expected {selector}");
+    };
+    let button = wait_for(&mut rig, "reader-float-plugin-probe");
+    rig.draw();
+    assert!(
+        rig.cx
+            .debug_bounds("reader-float-plugin-duplicate")
+            .is_none(),
+        "redraw does not remount"
+    );
+    rig.click(button.center());
+    wait_for(&mut rig, "reader-float-plugin-pressed");
+    assert!(
+        rig.cx.debug_bounds("reader-float-plugin-probe").is_none(),
+        "press updates mounted view"
+    );
+
+    // Reload the actual component under the same plugin/listener id, without rendering
+    // the intermediate stopped state or changing the native text selection.
+    rig.state.update(rig.cx, |st, cx| {
+        {
+            let runtime = st.plugin_popup_runtime();
+            let mut host = runtime.lock().expect("plugin runtime");
+            host.stop_plugin_lifecycle(PLUGIN_ID).expect("stop probe");
+            host.start_plugin_lifecycle(PLUGIN_ID).expect("restart probe");
+        }
+        st.sync_plugins_ui();
+        cx.notify();
+    });
+    wait_for(&mut rig, "reader-float-plugin-probe");
+    assert!(
+        rig.cx.debug_bounds("reader-float-plugin-pressed").is_none(),
+        "reload must not retain the old component's view"
+    );
+
+    // Starting another native drag while the old popup is mounted invalidates it
+    // before the replacement selection has been completed.
+    rig.press(a, MouseButton::Left);
+    assert!(rig.cx.debug_bounds("reader-float-plugin-actions").is_none());
+    rig.cx.simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
+    rig.release(b);
+    wait_for(&mut rig, "reader-float-plugin-probe");
+
+    rig.cx.simulate_keystrokes("escape");
+    rig.draw();
+    assert!(
+        rig.cx.debug_bounds("reader-float-plugin-actions").is_none(),
+        "dismissal removes popup actions"
+    );
+    rig.drag(a, b);
+    wait_for(&mut rig, "reader-float-plugin-probe"); // unmounted old instance, even when selection text matches
+    rig.state.update(rig.cx, |st, cx| {
+        st.set_plugin_permission(PLUGIN_ID, "reader.read", false, cx)
+            .expect("revoke reader permission");
+    });
+    for _ in 0..100 {
+        rig.draw();
+        if rig.cx.debug_bounds("reader-float-plugin-actions").is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        rig.cx.debug_bounds("reader-float-plugin-actions").is_none(),
+        "revoked reader access removes popup actions"
+    );
+}
