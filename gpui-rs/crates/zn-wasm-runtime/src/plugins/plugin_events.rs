@@ -1946,6 +1946,174 @@ mod tests {
         }
     }
 
+    /// Minimal real component with the selection case of the WIT reader event. It forwards
+    /// the *typed* value through a test-only import, so canonical ABI conversion and callback
+    /// invocation are both exercised (a host-side queue assertion alone cannot prove delivery).
+    fn selection_probe_component() -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, ConstExpr, CustomSection, EntityType, ExportKind, ExportSection,
+            Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
+            Instruction as I, MemorySection, MemoryType, Module, TypeSection, ValType,
+        };
+        use wit_component::{metadata, ComponentEncoder, StringEncoding};
+        use wit_parser::{Resolve, UnresolvedPackageGroup};
+
+        // Reuse the production selection/draft records; only the unrelated reader event
+        // arms are omitted by this focused probe. Both callback and capture share the type.
+        let reader_wit = include_str!("../../../../../plugin-api/wit/reader.wit");
+        let definition = |name: &str| {
+            let start = reader_wit.find(name).expect("production WIT definition");
+            let stop = reader_wit[start..].find("\n  }").expect("record end");
+            &reader_wit[start..start + stop + 4]
+        };
+        let wit = format!(
+            "package zinc:plugin@0.1.0;\ninterface event-types {{\n             type item-key = string; type reader-id = string; type json = string;\n             type rect = tuple<f64, f64, f64, f64>;\n{}\n{}\n{}\n{}\n{}\n             variant reader-event {{ selection-changed(selection-change) }}\n}}\n             interface capture {{ use event-types.{{reader-event}}; record-event: func(event: reader-event); }}\n             interface reader-events {{ use event-types.{{reader-event}}; on-reader-event: func(event: reader-event); }}\n             world probe {{ import capture; export reader-events; }}",
+            definition("enum annotation-kind {"), definition("record position {"),
+            definition("record new-annotation {"), definition("record text-selection {"),
+            definition("record selection-change {"),
+        );
+        let mut resolve = Resolve::new();
+        let group = UnresolvedPackageGroup::parse("selection-probe.wit", &wit).expect("probe WIT");
+        let package = resolve.push_group(group).expect("package");
+        let world = resolve.select_world(&[package], Some("probe")).expect("world");
+        let types_section =
+            metadata::encode(&resolve, world, StringEncoding::UTF8, None, false).expect("types");
+
+        // The nested selection record exceeds 16 flat canonical ABI parameters, so both
+        // the lifted callback and lowered capture pass one pointer into guest memory.
+        let mut types = TypeSection::new();
+        types.ty().function([ValType::I32], []);
+        types.ty().function([ValType::I32; 4], [ValType::I32]);
+        let mut imports = ImportSection::new();
+        imports.import("zinc:plugin/capture@0.1.0", "record-event", EntityType::Function(0));
+        let mut functions = FunctionSection::new();
+        functions.function(1).function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1, maximum: Some(1), memory64: false, shared: false, page_size_log2: None,
+        });
+        let mut globals = GlobalSection::new();
+        globals.global(GlobalType { val_type: ValType::I32, mutable: true, shared: false },
+            &ConstExpr::i32_const(1024));
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("cabi_realloc", ExportKind::Func, 1);
+        exports.export("zinc:plugin/reader-events@0.1.0#on-reader-event", ExportKind::Func, 2);
+        let mut code = CodeSection::new();
+        // Fixed, aligned bump allocation suffices for the few tiny inputs in this test.
+        let mut realloc = Function::new([(1, ValType::I32)]);
+        realloc.instruction(&I::GlobalGet(0))
+            .instruction(&I::I32Const(7)).instruction(&I::I32Add)
+            .instruction(&I::I32Const(-8)).instruction(&I::I32And)
+            .instruction(&I::LocalTee(4))
+            .instruction(&I::LocalGet(3)).instruction(&I::I32Add)
+            .instruction(&I::GlobalSet(0)).instruction(&I::LocalGet(4))
+            .instruction(&I::End);
+        code.function(&realloc);
+        let mut callback = Function::new([]);
+        callback.instruction(&I::LocalGet(0)).instruction(&I::Call(0)).instruction(&I::End);
+        code.function(&callback);
+        let mut module = Module::new();
+        module.section(&types).section(&imports).section(&functions).section(&memories)
+            .section(&globals).section(&exports).section(&code).section(&CustomSection {
+                name: "component-type:probe".into(), data: types_section.into(),
+            });
+        ComponentEncoder::default().module(&module.finish()).expect("module")
+            .validate(true).encode().expect("component")
+    }
+
+    #[derive(Default)]
+    struct SelectionCapture(Mutex<Vec<Value>>);
+
+    impl ComponentImportDispatcher for SelectionCapture {
+        fn call_import(
+            &self,
+            _plugin_id: &str,
+            _iface: &str,
+            func: &str,
+            args: &[Value],
+        ) -> std::result::Result<Value, ComponentImportError> {
+            assert_eq!(func, "record-event");
+            assert_eq!(args.len(), 1);
+            self.0.lock().unwrap().push(args[0].clone());
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn reader_selection_events_reach_a_typed_guest_in_order() {
+        let id = "selection-guest@zinc.test";
+        let mut runtime = PluginHostRuntime::empty();
+        // Never persist synthetic grants or failure state into a real plugin directory.
+        runtime.grants_file = None;
+        runtime.state_file = None;
+        let captured = Arc::new(SelectionCapture::default());
+        let component = Component::new(runtime.sandbox().engine(), selection_probe_component())
+            .expect("compile real selection component");
+        let instance: SharedComponent = Arc::new(Mutex::new(runtime.sandbox()
+            .instantiate_component(id, &component, SandboxPolicy::default(), captured.clone())
+            .expect("instantiate")));
+        runtime.plugins.insert(id.into(), test_record(id, Some(instance.clone())));
+        runtime.grant_permission(id, "reader.read").expect("grant");
+        runtime.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe");
+        let bus = runtime.event_bus();
+        let host = Arc::new(Mutex::new(runtime));
+        let selection = |text: &str| json!({
+            "text": text,
+            "draft": {
+                "key": null, "kind": "highlight", "color": "#ffd400", "text": text,
+                "comment": null, "pageLabel": "1", "sortIndex": null,
+                "position": { "pageIndex": 0, "rects": [[1., 2., 3., 4.]], "nextPageRects": [],
+                    "paths": [], "width": null, "fontSize": null, "rotation": null, "selector": null },
+                "tags": [], "authorName": null, "isExternal": false
+            }
+        });
+        let event = |selection: Value| json!({
+            "tag": "selection-changed", "val": {"reader": "PDF00001", "selection": selection}
+        });
+        let enqueue = |selection: Value| {
+            bus.lock().unwrap().enqueue(PluginEvent::ReaderEvent {
+                kind: "selection-changed".into(), event: event(selection),
+            });
+        };
+        let pump = || PluginHostRuntime::pump_events_off_lock(&host, monotonic_now_ms()).0;
+
+        // Force the component to look like an interactive call is waiting. The pump must
+        // not block and must later deliver A, B, and clear in order.
+        let busy = instance.lock().unwrap();
+        enqueue(selection("A"));
+        let reports = pump();
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].delivered());
+        enqueue(selection("B"));
+        enqueue(Value::Null);
+        assert!(captured.0.lock().unwrap().is_empty());
+        drop(busy);
+        let reports = pump();
+        assert_eq!(reports.len(), 3, "{reports:?}");
+        assert!(reports.iter().all(PluginEventReport::delivered), "{reports:?}");
+        {
+            let received = captured.0.lock().unwrap();
+            assert_eq!(received.len(), 3);
+            for (record, expected) in received.iter().zip(["A", "B"]) {
+                assert_eq!(record["tag"], "selection-changed");
+                assert_eq!(record["val"]["reader"], "PDF00001");
+                assert_eq!(record["val"]["selection"]["text"], expected);
+                assert_eq!(record["val"]["selection"]["draft"]["position"]["pageIndex"], 0);
+                assert_eq!(record["val"]["selection"]["draft"]["position"]["rects"], json!([[1., 2., 3., 4.]]));
+            }
+            assert!(received[2]["val"]["selection"].is_null());
+        }
+        enqueue(selection("old subscription"));
+        host.lock().unwrap().call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])]).unwrap();
+        assert!(pump().is_empty(), "replacing a subscription invalidates its queued text");
+        enqueue(selection("revoked"));
+        host.lock().unwrap().revoke_permission(id, "reader.read").unwrap();
+        assert!(pump().is_empty(), "revocation invalidates its queued text");
+        assert_eq!(captured.0.lock().unwrap().len(), 3);
+    }
+
     #[test]
     fn refresh_menu_showing_off_lock_skips_plugin_answering_a_column_call() {
         let sandbox = WasmSandboxEngine::new().expect("engine");
