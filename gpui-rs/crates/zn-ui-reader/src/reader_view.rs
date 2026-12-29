@@ -73,6 +73,8 @@ mod find_results;
 mod pdf_canvas;
 mod read_aloud;
 mod reading_hover;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_popup;
 #[cfg_attr(target_arch = "wasm32", path = "reader_view/recognise_text_web.rs")]
 mod recognise_text;
 pub(crate) use find_results::match_snippet_text;
@@ -1409,6 +1411,8 @@ pub struct ReaderView {
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     popover_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_popup_views: RefCell<Vec<plugin_popup::MountedPopup>>,
     selection: Option<TextSelection>,
     selection_comment_open: bool,
     selection_comment_input: Entity<ZnTextInput>,
@@ -2154,6 +2158,10 @@ impl ReaderView {
             }
             let prev = std::mem::replace(&mut last_snapshot, next.clone());
             let mut should_notify = next.is_active;
+            #[cfg(not(target_arch = "wasm32"))]
+            if !next.is_active {
+                this.plugin_popup_views.borrow_mut().clear();
+            }
 
             if next.pdf_gpu != this.last_pdf_gpu_rendering {
                 this.last_pdf_gpu_rendering = next.pdf_gpu;
@@ -2275,6 +2283,8 @@ impl ReaderView {
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_bounds: Rc::new(RefCell::new(None)),
             popover_bounds: Rc::new(RefCell::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_popup_views: RefCell::new(Vec::new()),
             selection: None,
             selection_comment_open: false,
             selection_comment_input,
@@ -5511,6 +5521,8 @@ impl ReaderView {
     fn publish_plugin_pdf_selection(&self, _cx: &Context<Self>) {}
 
     fn clear_plugin_pdf_selection(&self, cx: &Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.plugin_popup_views.borrow_mut().clear();
         #[cfg(not(target_arch = "wasm32"))]
         self.state
             .read(cx)
@@ -9278,6 +9290,16 @@ impl ReaderView {
             )
             .child(top_row);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let plugin_actions_shown = if !self.reading_view && has_sel_text {
+            if let Some(actions) = self.render_plugin_popup_actions(theme, cx) {
+                bar = bar.child(actions);
+                true
+            } else { false }
+        } else { false };
+        #[cfg(target_arch = "wasm32")]
+        let plugin_actions_shown = false;
+
         if comment_open {
             let color_idx = self.tool_color_idx;
             bar = bar.child(
@@ -9326,7 +9348,8 @@ impl ReaderView {
         let est_bar_w = (474.0 + (snippet_chars.min(36) as f32) * 6.0)
             .clamp(504.0, 644.0)
             .min(max_bar_w);
-        let est_bar_h = if comment_open { 86.0 } else { 44.0 };
+        let est_bar_h = if comment_open { 86.0 } else { 44.0 }
+            + if plugin_actions_shown { 34.0 } else { 0.0 };
         let placement = place_floating_card(norm_in_pane, pane_w, pane_h, est_bar_w, est_bar_h);
 
         let mut host = div()
@@ -9952,6 +9975,7 @@ fn hash_reader_ro_sig(st: &AppState) -> u64 {
 
 fn hash_plugin_reader_buttons(st: &AppState) -> u64 {
     let mut h = DefaultHasher::new();
+    st.plugins.selection_popup_listeners.hash(&mut h);
     st.plugins.reader_buttons.len().hash(&mut h);
     for btn in &st.plugins.reader_buttons {
         btn.plugin_id.hash(&mut h);
