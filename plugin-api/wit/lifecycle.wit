@@ -158,6 +158,7 @@ interface app {
     ///      "extend.command-search", "extend.reader-sections" (item pane sections in reader tabs)
     ///  reader: "reader.events", "reader.panels", "reader.overlays", "reader.split-view", "reader.read-aloud",
     ///      "reader.web" (plugin UI in the EPUB and snapshot readers)
+    ///  net: "net.interactive-menu-budget" (explicit menu callbacks have a bounded 30-second deadline)
     ///  note editor: "note-editor.head"
     features: list<string>,
   }

@@ -446,6 +446,7 @@ impl InProcessHostDispatcher {
                     "ui.item-pane-section",
                     "extend.menubar",
                     "extend.command-search",
+                    "net.interactive-menu-budget",
                     "reader.events",
                     "reader.panels"
                 ]

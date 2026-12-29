@@ -67,6 +67,20 @@ fn queue_job(key: String, job: impl FnOnce() + Send + 'static) {
 pub const EVENT_CALL_DEADLINE_MS: u64 = 5_000;
 /// Wall-clock budget of one declarative UI call (`ui-events.mount`, `update-context`, `on-event`, `resync`).
 pub const UI_CALL_DEADLINE_MS: u64 = 5_000;
+
+/// An explicitly chosen menu command may perform network I/O off the UI thread.
+/// Give it a longer, still finite wall-clock budget; background deliveries,
+/// declarative rendering and the execution fuel policy keep their existing bounds.
+const MENU_COMMAND_DEADLINE_MS: u64 = 30_000;
+
+fn queued_call_deadline_ms(iface: &str, func: &str) -> u64 {
+    if (iface, func) == ("extend-handlers", "on-menu-command") {
+        MENU_COMMAND_DEADLINE_MS
+    } else {
+        UI_CALL_DEADLINE_MS
+    }
+}
+
 /// How long a call made on a background thread waits for a plugin that is busy.
 const CALL_WAIT_MS: u64 = 2_000;
 
@@ -1363,7 +1377,7 @@ impl PluginHostRuntime {
         });
     }
 
-    /// The body of [`Self::queue_calls`]: runs with [`UI_CALL_DEADLINE_MS`] (paused while waiting
+    /// The body of [`Self::queue_calls`]: uses a bounded deadline for the callback (paused while waiting
     /// for the user to answer `ui.alert`/`confirm`/`prompt`/`popup-menu`).
     fn run_calls(
         host: &Mutex<Self>,
@@ -1395,7 +1409,7 @@ impl PluginHostRuntime {
                 }
                 ui_host.interactive(plugin_id, || match &engine {
                     Some(eng) => {
-                        handle.call_export_within(iface, func, args, eng, UI_CALL_DEADLINE_MS)
+                        handle.call_export_within(iface, func, args, eng, queued_call_deadline_ms(iface, func))
                     }
                     None => handle.call_export(iface, func, args),
                 })
@@ -1762,6 +1776,69 @@ mod tests {
             }
             Ok(Value::Null)
         }
+    }
+
+    /// The same guest deadline also clamps synchronous HTTP via remaining_call_budget.
+    struct BudgetProbe {
+        observed: Arc<Mutex<Option<std::time::Duration>>>,
+        delay: std::time::Duration,
+    }
+
+    impl ComponentImportDispatcher for BudgetProbe {
+        fn call_import(
+            &self,
+            _plugin_id: &str,
+            _iface: &str,
+            _func: &str,
+            _args: &[Value],
+        ) -> std::result::Result<Value, ComponentImportError> {
+            *self.observed.lock().unwrap() = crate::sandbox::remaining_call_budget();
+            std::thread::sleep(self.delay);
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn explicit_menu_command_budget_allows_slow_io_without_extending_other_callbacks() {
+        assert_eq!(
+            queued_call_deadline_ms("extend-handlers", "on-menu-command"),
+            30_000
+        );
+        for (iface, func) in [
+            ("extend-handlers", "on-menu-showing"),
+            ("ui-events", "on-event"),
+            ("reader-events", "on-selection-changed"),
+            ("events", "on-timer"),
+        ] {
+            assert_eq!(queued_call_deadline_ms(iface, func), 5_000);
+        }
+
+        let sandbox = WasmSandboxEngine::new().expect("engine");
+        let component = Component::new(sandbox.engine(), gate_component()).expect("compile");
+        let observed = Arc::new(Mutex::new(None));
+        let probe: Arc<dyn ComponentImportDispatcher> = Arc::new(BudgetProbe {
+            observed: Arc::clone(&observed),
+            delay: std::time::Duration::from_secs(6),
+        });
+        let mut guest = sandbox
+            .instantiate_component(
+                "slow-menu@zinc.test",
+                &component,
+                SandboxPolicy::default(),
+                probe,
+            )
+            .expect("instance");
+        let result = guest.call_export_within(
+            "test:deadline/guest",
+            "wait",
+            &[],
+            sandbox.engine(),
+            queued_call_deadline_ms("extend-handlers", "on-menu-command"),
+        );
+        assert!(matches!(result, WireResult::Ok(_)), "{result:?}");
+        let remaining = observed.lock().unwrap().expect("active guest budget");
+        assert!(remaining > std::time::Duration::from_secs(6));
+        assert!(remaining <= std::time::Duration::from_secs(30));
     }
 
     #[test]
