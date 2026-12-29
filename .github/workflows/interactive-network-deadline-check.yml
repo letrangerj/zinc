@@ -1,0 +1,31 @@
+name: Interactive menu network deadline regression
+on:
+  push:
+    branches: ['evidence/interactive-plugin-network-deadline']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify candidate source and install linker
+        run: |
+          test "$(git rev-parse HEAD^)" = '1b8373e86567c62277fdc8bb941bcc73ce3b09bd'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+          rustc --version
+      - name: Compile and run actual Wasmtime deadline regression
+        run: cargo test --manifest-path gpui-rs/Cargo.toml --locked -p zn-wasm-runtime --lib explicit_menu_command_budget_allows_slow_io_without_extending_other_callbacks -- --nocapture
+      - name: Run existing isolated deadline and queue regressions
+        run: |
+          cargo test --manifest-path gpui-rs/Cargo.toml --locked -p zn-wasm-runtime --lib plugin_events::tests -- --nocapture
