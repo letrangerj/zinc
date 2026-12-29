@@ -487,7 +487,31 @@ fn pdf_selection_popup_mounts_and_dispatches_plugin_action(cx: &mut TestAppConte
         rig.cx.debug_bounds("reader-float-plugin-actions").is_none(),
         "do not mount while dragging"
     );
-    rig.release(b);
+    // A different plugin callback may hold the runtime during the first render.
+    // Creating the view must not depend on getting that lock on the UI thread.
+    let runtime = rig.cx.read(|cx| rig.state.read(cx).plugin_popup_runtime());
+    std::thread::scope(|scope| {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let runtime_for_lock = runtime.clone();
+        scope.spawn(move || {
+            let _guard = runtime_for_lock.lock().expect("runtime lock");
+            entered_tx.send(()).expect("signal held");
+            let _ = release.recv_timeout(Duration::from_secs(10));
+        });
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("runtime held");
+        rig.release(b);
+        assert!(runtime.try_lock().is_err(), "runtime still busy");
+        assert_eq!(
+            rig.cx
+                .read(|cx| rig.reader.read(cx).plugin_popup_view_count_for_test()),
+            1,
+            "the first completed selection queues exactly one mount while runtime is busy"
+        );
+        release_tx.send(()).expect("release runtime");
+    });
     let wait_for = |rig: &mut Rig<'_>, selector: &'static str| {
         for _ in 0..100 {
             rig.draw();

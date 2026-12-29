@@ -92,6 +92,12 @@ impl ReaderView {
         }
     }
 
+    /// Test hook: the queued mounts, including those waiting for a busy runtime.
+    #[doc(hidden)]
+    pub fn plugin_popup_view_count_for_test(&self) -> usize {
+        self.plugin_popup_views.borrow().len()
+    }
+
     pub(super) fn render_plugin_popup_actions(
         &self,
         theme: &ThemeTokens,
