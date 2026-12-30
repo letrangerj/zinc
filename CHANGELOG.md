@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **PDF selection events for plugins:** plugins with reader permission can subscribe to completed text selections and clear events, for dictionaries and other reader tools.
+- **Plugin actions beside selected PDF text:** plugins with Reader access can add buttons to the floating text selection popup, for tools such as translation or dictionaries.
 
 ### Fixed
 - **The arrow back on the preview at the top of the item pane (#100, @alberti42):** when you scroll down on the first page, **‹** is now active and brings you back to the top. Before, it stayed grey. Partway down any other page, it goes to the top of that page first.

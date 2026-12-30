@@ -69,6 +69,9 @@ use crate::web_extractor::{
 };
 
 mod plugin_events;
+mod reader_popup;
+pub use reader_popup::{is_pdf_selection_popup_listener, ReaderPopupAction, ReaderPopupView};
+
 pub use plugin_events::{
     install_reason, queue_worker_job, EventOutcome, PluginEventReport, APP_SHUTDOWN_DEADLINE_MS,
     EVENT_CALL_DEADLINE_MS, LIFECYCLE_CALL_DEADLINE_MS, UI_CALL_DEADLINE_MS,
@@ -833,6 +836,11 @@ impl InProcessHostDispatcher {
                 Self::check_cap(&st, plugin_id, "reader.ui")?;
                 if let Some(reg) = args.first() {
                     if let Some(id) = reg.get("id").and_then(Value::as_str) {
+                        st.runtime_contributions.retain(|c| {
+                            !(c.plugin_id == plugin_id
+                                && c.kind == ContributionKind::ReaderButton
+                                && c.id == id)
+                        });
                         st.runtime_contributions.push(PluginContribution {
                             plugin_id: plugin_id.to_owned(),
                             kind: ContributionKind::ReaderButton,
